@@ -1,22 +1,28 @@
+
 import datetime
-import os 
+import os
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 
+
+
 DB_PATH = os.environ.get("FLASHCARD_DB", "flashcards.db")
+
 
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
 
 def init_db() -> None:
     conn = get_connection()
@@ -53,18 +59,21 @@ def init_db() -> None:
     finally:
         conn.close()
 
+
+
 def create_api_key(owner: str) -> str:
     key = secrets.token_hex(16)
     conn = get_connection()
     try:
         conn.execute(
             "INSERT INTO api_keys (key, owner) VALUES (?, ?)",
-            (key,owner),
+            (key, owner),
         )
         conn.commit()
     finally:
         conn.close()
     return key
+
 
 async def verify_api_key(x_api_key: str = Header()) -> sqlite3.Row:
     conn = get_connection()
@@ -79,12 +88,14 @@ async def verify_api_key(x_api_key: str = Header()) -> sqlite3.Row:
     return row
 
 
+
 def log_rating(card_id: int, rating: int, api_key: str) -> None:
-    with open("rating.log", "a") as f:
+    with open("ratings.log", "a") as f:
         f.write(
             f"{datetime.datetime.now().isoformat()} - "
             f"card={card_id} rating={rating} key={api_key}\n"
         )
+
 
 def update_deck_stats(deck_id: int) -> None:
     conn = get_connection()
@@ -98,12 +109,14 @@ def update_deck_stats(deck_id: int) -> None:
     with open("stats.log", "a") as f:
         f.write(
             f"{datetime.datetime.now().isoformat()} - "
-            f"deck={deck_id} cards={row['n']} avg_ease ={row['avg_ease']:.3f}\n"
+            f"deck={deck_id} cards={row['n']} avg_ease={row['avg_ease']:.3f}\n"
         )
+
 
 
 class RegisterBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
+
 
 class DeckBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
@@ -113,35 +126,52 @@ class CardBody(BaseModel):
     front: str = Field(..., min_length=1)
     back: str = Field(..., min_length=1)
 
+
 class RateBody(BaseModel):
     rating: int = Field(..., ge=1, le=4)
+
 
 
 def get_api_key_for_limiter(request: Request) -> str:
     return request.headers.get("x-api-key", "anonymous")
 
+
 limiter = Limiter(key_func=get_api_key_for_limiter)
+
+
+
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     yield
 
+
 app = FastAPI(
-    title="FLASH CARD STUDY API",
-    description="I think you know how flash cards work",
+    title="Flashcard Study API",
+    description="Register for an API key, build decks, study with simple spaced repetition.",
     version="0.0.1",
     lifespan=lifespan,
 )
 app.state.limiter = limiter
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/")
+async def root():
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
 
 @app.exception_handler(RateLimitExceeded)
 async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
     return JSONResponse(
         status_code=429,
-        content={"detail": "Rate limit exceeded Try again later!"},
+        content={"detail": "Rate limit exceeded. Try again later!"},
     )
+
 
 
 @app.post("/register")
@@ -149,12 +179,15 @@ async def register(body: RegisterBody):
     key = create_api_key(body.name)
     return {
         "api_key": key,
-        "message": "Save this before it vanishes",
+        "message": "Save this key! You won't be able to see it again.",
     }
+
 
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
 
 @app.post("/decks", dependencies=[Depends(verify_api_key)])
 @limiter.limit("30/minute")
@@ -186,8 +219,6 @@ async def list_decks(request: Request, key_info=Depends(verify_api_key)):
     return [dict(r) for r in rows]
 
 
-
-
 @app.get("/decks/{deck_id}", dependencies=[Depends(verify_api_key)])
 @limiter.limit("30/minute")
 async def get_deck(request: Request, deck_id: int, key_info=Depends(verify_api_key)):
@@ -206,8 +237,6 @@ async def get_deck(request: Request, deck_id: int, key_info=Depends(verify_api_k
     finally:
         conn.close()
     return {"deck": dict(deck), "cards": [dict(c) for c in cards]}
-                            
-
 
 
 @app.delete("/decks/{deck_id}", dependencies=[Depends(verify_api_key)])
@@ -221,11 +250,10 @@ async def delete_deck(request: Request, deck_id: int, key_info=Depends(verify_ap
         )
         conn.commit()
         if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail= "Deck not found")
+            raise HTTPException(status_code=404, detail="Deck not found")
     finally:
         conn.close()
     return {"deleted": deck_id}
-
 
 
 
@@ -254,7 +282,6 @@ async def add_card(
     finally:
         conn.close()
     return {"id": card_id, "front": body.front, "back": body.back}
-
 
 
 @app.get("/decks/{deck_id}/study", dependencies=[Depends(verify_api_key)])
@@ -288,7 +315,6 @@ async def study_deck(
     return {"deck_id": deck_id, "due": [dict(r) for r in rows], "count": len(rows)}
 
 
-
 @app.post("/cards/{card_id}/rate", dependencies=[Depends(verify_api_key)])
 @limiter.limit("30/minute")
 async def rate_card(
@@ -296,7 +322,7 @@ async def rate_card(
     card_id: int,
     body: RateBody,
     background_tasks: BackgroundTasks,
-    key_info= Depends(verify_api_key),
+    key_info=Depends(verify_api_key),
 ):
     conn = get_connection()
     try:
@@ -305,7 +331,7 @@ async def rate_card(
             SELECT c.id, c.deck_id, c.interval_days, c.ease
             FROM cards c
             JOIN decks d ON d.id = c.deck_id
-            WHERE c.id =  ? AND d.owner_key =  ?
+            WHERE c.id = ? AND d.owner_key = ?
             """,
             (card_id, key_info["key"]),
         ).fetchone()
@@ -350,10 +376,11 @@ async def rate_card(
     }
 
 
+
 def main():
     import uvicorn
     uvicorn.run(
-        "resolution_week4_nxyz109.main:app",
+        "resolution_week5_nxyz109.main:app",
         host="127.0.0.1",
         port=8000,
         reload=False,

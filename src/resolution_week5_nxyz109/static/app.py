@@ -25,5 +25,13 @@ def show_message(container, text, kind="info"):
     container.insertBefore(msg, container.firstChild)
     return msg
 
+def make_button(label, handler, **kwargs):
+    cls = kwargs.pop("Class", "")
+    btn = html.BUTTON(label, Class=cls)
+    btn.bind("click", handler)
+    for k, v in kwargs.items():
+        setattr(btn, k, v)
+    return btn
+
 
 
